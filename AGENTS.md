@@ -28,6 +28,12 @@ If the user (or orchestrator) says “continue Bystorm / Tormenta / pedidos”, 
 6. **Tests:** extend `test_main.py` (cases T1–T9 in the plan) for order/stock flows.  
 7. **Language:** UI and user-facing strings stay in **Spanish** (Argentina-friendly). Code/comments can be ES or EN; match surrounding file style.
 
+## Git & GitHub account isolation (`m1976cl-web` only)
+
+1. This repo (`m1976cl-web/bystorm`) must operate **exclusively** under GitHub account `m1976cl-web` (`m1976cl@gmail.com`) and the dedicated SSH remote `git@github-m1976cl:m1976cl-web/bystorm.git`. Do not commit or configure `origin` under any other personal/external account.
+2. **Never run `gh auth switch`** — it changes global CLI state and breaks parallel projects on other accounts. If `gh` CLI is ever needed, scope auth only to that single command/session (`$env:GH_TOKEN = (gh auth token -u m1976cl-web)` in PowerShell), and never print or commit tokens.
+3. Do not bypass the local `.git/hooks/pre-commit` identity guardrail (`--no-verify`).
+
 ## How to run
 
 ```bash
