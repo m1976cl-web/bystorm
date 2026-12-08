@@ -7,6 +7,7 @@
 # ///
 
 import os
+import re
 import math
 import json
 import uuid
@@ -865,7 +866,7 @@ def list_clients():
     return _load_clients()
 
 @app.get("/api/clients/pin/{pin}")
-def get_client_by_pin(pin: str = Path(..., min_length=4, max_length=8, regex=r"^[0-9]{4,8}$")):
+def get_client_by_pin(pin: str = Path(..., min_length=4, max_length=8, pattern=r"^[0-9]{4,8}$")):
     clients = _load_clients()
     for c in clients:
         if c.get("pin") == pin:
@@ -1582,6 +1583,26 @@ class OrderStatusUpdate(BaseModel):
     status: str
 
 
+class OrderFromQuoteCreate(BaseModel):
+    client_id: Optional[str] = ""
+    client_name: Optional[str] = ""
+    product_key: str
+    product_name: Optional[str] = ""
+    variant_id: Optional[str] = ""
+    variant_name: Optional[str] = ""
+    quantity: int = Field(1, ge=1)
+    size: str = "M"
+    quoted_price: float = Field(0, ge=0)
+    deposit_amount: float = Field(0, ge=0)
+    due_date: str = ""
+    materials_cost_snapshot: Optional[float] = None
+    labor_cost_snapshot: Optional[float] = None
+    retail_price_snapshot: Optional[float] = None
+    notes: str = ""
+    custom_notes: str = ""
+    contact_phone: str = ""
+
+
 def _compute_payment_fields(
     quoted_price: float,
     deposit_amount: float,
@@ -2077,6 +2098,105 @@ def create_order(order: OrderCreate):
     orders.append(new_order)
     _save_orders(orders)
     return new_order
+
+
+@app.post("/api/orders/from-quote", status_code=201)
+def create_order_from_quote(body: OrderFromQuoteCreate):
+    """Crea una orden en estado pendiente a partir de los datos de una cotización (D4)."""
+    client_name = (body.client_name or "").strip()
+    contact_phone = (body.contact_phone or "").strip()
+    if body.client_id:
+        for c in _load_clients():
+            if c.get("id") == body.client_id:
+                if not client_name:
+                    client_name = c.get("name", "")
+                if not contact_phone:
+                    cand = (c.get("phone") or c.get("contact") or "").strip()
+                    if sum(ch.isdigit() for ch in cand) >= 6:
+                        contact_phone = cand
+                break
+    if not client_name:
+        client_name = "Cliente"
+
+    products = _load_products()
+    prod = products.get(body.product_key, {}) if isinstance(products, dict) else {}
+    product_name = (body.product_name or "").strip() or prod.get("name") or body.product_key
+    variant_name = (body.variant_name or "").strip()
+    if body.variant_id and not variant_name and isinstance(prod.get("variants"), list):
+        for v in prod["variants"]:
+            if v.get("id") == body.variant_id:
+                variant_name = v.get("name", "")
+                break
+
+    retail_snap = body.retail_price_snapshot if body.retail_price_snapshot is not None else body.quoted_price
+    order_model = OrderCreate(
+        client_id=body.client_id or "",
+        client_name=client_name,
+        product_key=body.product_key,
+        product_name=product_name,
+        variant_id=body.variant_id or "",
+        variant_name=variant_name,
+        quantity=body.quantity,
+        size=body.size or "M",
+        custom_notes=body.custom_notes or body.notes or "",
+        notes=body.notes or body.custom_notes or "",
+        quoted_price=body.quoted_price,
+        due_date=body.due_date or "",
+        status="pendiente",
+        deposit_amount=body.deposit_amount,
+        materials_cost_snapshot=body.materials_cost_snapshot,
+        labor_cost_snapshot=body.labor_cost_snapshot,
+        retail_price_snapshot=retail_snap,
+        contact_phone=contact_phone,
+    )
+    return create_order(order_model)
+
+
+@app.get("/api/orders/{order_id}/whatsapp-ready")
+def get_order_whatsapp_ready(order_id: str):
+    """Genera texto y link wa.me para avisar al cliente que su pedido está listo (D9)."""
+    orders = _load_orders()
+    order = next((o for o in orders if o["id"] == order_id), None)
+    if not order:
+        raise HTTPException(status_code=404, detail="Pedido no encontrado.")
+
+    phone = (order.get("contact_phone") or "").strip()
+    if not phone and order.get("client_id"):
+        for c in _load_clients():
+            if c.get("id") == order["client_id"]:
+                cand = (c.get("phone") or c.get("contact") or "").strip()
+                if sum(ch.isdigit() for ch in cand) >= 6:
+                    phone = cand
+                break
+
+    digits = re.sub(r"\D", "", phone)
+    client_name = order.get("client_name") or "hola"
+    product_name = order.get("product_name") or order.get("product_key") or "Prenda"
+    variant_name = (order.get("variant_name") or "").strip()
+    variant_suffix = f" ({variant_name})" if variant_name and variant_name != "Standard / Base" else ""
+    qty = int(order.get("quantity") or 1)
+    size = order.get("size") or "M"
+    quoted = float(order.get("quoted_price") or 0)
+    balance = float(order.get("balance_amount") or 0)
+    quoted_fmt = f"{int(round(quoted)):,}".replace(",", ".")
+    balance_fmt = f"{int(round(balance)):,}".replace(",", ".")
+
+    text = (
+        f"Hola {client_name}! ⚡\n"
+        f"Tu pedido de Tormenta Indumentaria ya está listo:\n"
+        f"• {product_name}{variant_suffix} × {qty} (talle {size})\n"
+        f"• Total: ${quoted_fmt}\n"
+        f"• Saldo: ${balance_fmt}\n"
+        f"Podemos coordinar entrega o retiro cuando quieras.\n"
+        f"Gracias por elegir Tormenta Indumentaria 🖤"
+    )
+    url = f"https://wa.me/{digits}?text={urllib.parse.quote(text)}" if digits else None
+    return {
+        "order_id": order_id,
+        "text": text,
+        "url": url,
+        "phone": digits,
+    }
 
 
 @app.put("/api/orders/{order_id}")

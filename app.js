@@ -506,6 +506,225 @@ window.fetch = async function(resource, options) {
     return originalFetch(resource, options);
 };
 
+// Helpers compartidos para paridad Offline <-> FastAPI en Pedidos y BOM
+const MOCK_VALID_ORDER_STATUSES = ["pendiente", "en_confeccion", "terminado", "entregado"];
+
+function mockComputePaymentFields(quotedPrice, depositAmount, amountPaidTotal = 0, paymentStatus = null) {
+    const quoted = Number(quotedPrice) || 0;
+    const deposit = Number(depositAmount) || 0;
+    let paid = Number(amountPaidTotal) || 0;
+    if (paid <= 0 && deposit > 0) paid = deposit;
+    const balance = Math.round(Math.max(0, quoted - paid) * 100) / 100;
+
+    let status;
+    if (quoted <= 0 && paid <= 0) {
+        status = "sin_pago";
+    } else if (paid <= 0) {
+        status = "sin_pago";
+    } else if (quoted > 0 && paid + 0.009 >= quoted) {
+        status = "pagado";
+    } else {
+        status = "adelanto";
+    }
+
+    if (["sin_pago", "adelanto", "seña", "pagado"].includes(paymentStatus) && quoted <= 0 && paid <= 0) {
+        status = paymentStatus === "sin_pago" ? "sin_pago" : status;
+    }
+    if (status === "seña") status = "adelanto";
+
+    return {
+        deposit_amount: Math.round(deposit * 100) / 100,
+        amount_paid_total: Math.round(paid * 100) / 100,
+        balance_amount: balance,
+        payment_status: status
+    };
+}
+
+function mockNormalizeOrder(order) {
+    const o = { ...order };
+    const defaults = {
+        client_id: "",
+        variant_id: "",
+        variant_name: "",
+        quantity: 1,
+        size: "M",
+        custom_notes: "",
+        notes: "",
+        quoted_price: 0,
+        due_date: "",
+        status: "pendiente",
+        deposit_amount: 0,
+        deposit_date: null,
+        amount_paid_total: 0,
+        payment_status: "sin_pago",
+        materials_cost_snapshot: null,
+        labor_cost_snapshot: null,
+        retail_price_snapshot: null,
+        stock_deducted: false,
+        production_id: null,
+        contact_phone: "",
+        whatsapp_ready_sent_at: null,
+        tracking_number: "",
+        shipping_agency: ""
+    };
+    for (const [k, v] of Object.entries(defaults)) {
+        if (o[k] === undefined) o[k] = v;
+    }
+    o.quantity = Math.max(1, parseInt(o.quantity, 10) || 1);
+    for (const numKey of ["quoted_price", "deposit_amount", "amount_paid_total"]) {
+        if (o[numKey] == null) o[numKey] = 0;
+    }
+    if (!o.notes && o.custom_notes) o.notes = o.custom_notes;
+    if (!o.custom_notes && o.notes) o.custom_notes = o.notes;
+
+    const pay = mockComputePaymentFields(o.quoted_price, o.deposit_amount, o.amount_paid_total);
+    o.balance_amount = pay.balance_amount;
+    o.payment_status = pay.payment_status;
+    o.amount_paid_total = pay.amount_paid_total;
+    o.deposit_amount = pay.deposit_amount;
+
+    if (!MOCK_VALID_ORDER_STATUSES.includes(o.status)) o.status = "pendiente";
+    o.stock_deducted = Boolean(o.stock_deducted || o.bom_deducted);
+    return o;
+}
+
+function mockBuildOrderFromCreate(body, existing = null) {
+    const notes = String(body.notes || body.custom_notes || "").trim();
+    const quoted = Number(body.quoted_price) || 0;
+    const deposit = Number(body.deposit_amount) || 0;
+    const paid = Number(body.amount_paid_total) || 0;
+    const pay = mockComputePaymentFields(quoted, deposit, paid);
+
+    const data = {
+        client_id: body.client_id || "",
+        client_name: body.client_name || "Cliente",
+        product_key: body.product_key,
+        product_name: body.product_name || body.product_key,
+        variant_id: body.variant_id || "",
+        variant_name: body.variant_name || "",
+        quantity: Math.max(1, parseInt(body.quantity, 10) || 1),
+        size: body.size || "M",
+        custom_notes: notes,
+        notes: notes,
+        quoted_price: quoted,
+        due_date: body.due_date || "",
+        status: body.status || "pendiente",
+        deposit_date: body.deposit_date || (deposit > 0 ? new Date().toISOString().slice(0, 10) : null),
+        materials_cost_snapshot: body.materials_cost_snapshot ?? null,
+        labor_cost_snapshot: body.labor_cost_snapshot ?? null,
+        retail_price_snapshot: body.retail_price_snapshot ?? (quoted ? quoted : null),
+        stock_deducted: existing ? Boolean(existing.stock_deducted || existing.bom_deducted) : false,
+        production_id: existing ? (body.production_id || existing.production_id || null) : null,
+        contact_phone: body.contact_phone || "",
+        whatsapp_ready_sent_at: existing ? (body.whatsapp_ready_sent_at || existing.whatsapp_ready_sent_at || null) : (body.whatsapp_ready_sent_at || null),
+        tracking_number: body.tracking_number || "",
+        shipping_agency: body.shipping_agency || "",
+        ...pay
+    };
+    return data;
+}
+
+function mockGetProductBom(prodData, variantId = null) {
+    if (!prodData) return null;
+    if (variantId && Array.isArray(prodData.variants)) {
+        const variant = prodData.variants.find(v => v.id === variantId);
+        if (variant && variant.bom_override) {
+            return { ...prodData, ...variant.bom_override };
+        }
+    }
+    return prodData;
+}
+
+function mockDeductBomForProduct(productKey, quantity, reference = "", variantId = null) {
+    if (!productKey || productKey === "custom") return { ok: true, movements: [] };
+    const products = getMockData('products') || DEFAULT_PRODUCTS;
+    const prodData = products[productKey] || DEFAULT_PRODUCTS[productKey];
+    if (!prodData) {
+        return { ok: false, status: 400, detail: `Producto '${productKey}' no encontrado en el catálogo para descontar stock.` };
+    }
+    const bom = mockGetProductBom(prodData, variantId);
+    const qty = Math.max(1, parseInt(quantity, 10) || 1);
+    const needed = {
+        cinta: Math.round((bom.cinta || 0) * qty * 100) / 100,
+        cadenas: Math.round((bom.cadenas || 0) * qty * 100) / 100,
+        argollas: (bom.argollas || 0) * qty,
+        hebillas: (bom.hebillas || 0) * qty,
+        remaches: (bom.remaches || 0) * qty,
+        ojalillos: (bom.ojalillos || 0) * qty,
+        varillas: (bom.varillas || 0) * qty,
+        tachas: (bom.tachas || 0) * qty,
+        mosquetones: (bom.mosquetones || 0) * qty
+    };
+    if ((bom.panels_count || 0) > 0 && (bom.panel_width || 0) > 0 && (bom.panel_height || 0) > 0) {
+        needed.cuerina_rollo = jsCalculateCuerinaConsumedM(bom.panel_width, bom.panel_height, bom.panels_count * qty);
+    }
+
+    const actualNeeded = {};
+    for (const [k, v] of Object.entries(needed)) {
+        if (v && v > 0) actualNeeded[k] = v;
+    }
+
+    const inventory = getMockData('inventory') || [];
+    const inventoryDict = {};
+    inventory.forEach(item => { inventoryDict[item.item_key] = { ...item }; });
+
+    const shortages = [];
+    for (const [key, reqQty] of Object.entries(actualNeeded)) {
+        const invItem = inventoryDict[key];
+        if (!invItem) {
+            shortages.push(`Insumo '${key}' no encontrado en inventario`);
+        } else if (invItem.stock < reqQty) {
+            shortages.push(`${invItem.name} (falta ${Math.round((reqQty - invItem.stock) * 100) / 100} ${invItem.unit})`);
+        }
+    }
+    if (shortages.length > 0) {
+        return { ok: false, status: 400, detail: "Falta stock de materiales: " + shortages.join(", ") };
+    }
+
+    const movements = getMockData('movements') || [];
+    const created = [];
+    const ref = reference || `Producción ${qty}x ${productKey}`;
+    for (const [key, reqQty] of Object.entries(actualNeeded)) {
+        inventoryDict[key].stock = Math.round((inventoryDict[key].stock - reqQty) * 100) / 100;
+        const mov = {
+            id: Math.random().toString(36).substring(2, 10),
+            item_key: key,
+            quantity: -reqQty,
+            movement_type: "produccion",
+            reference: ref,
+            date: new Date().toISOString()
+        };
+        movements.push(mov);
+        created.push(mov);
+    }
+    setMockData('inventory', Object.values(inventoryDict));
+    setMockData('movements', movements);
+    return { ok: true, movements: created };
+}
+
+function mockCreateProductionFromOrder(order) {
+    const qty = Math.max(1, parseInt(order.quantity, 10) || 1);
+    const materials = Number(order.materials_cost_snapshot) || 0;
+    const labor = Number(order.labor_cost_snapshot) || 0;
+    const retail = Number(order.retail_price_snapshot || order.quoted_price) || 0;
+    const newRecord = {
+        id: Math.random().toString(36).substring(2, 10),
+        date: new Date().toISOString(),
+        product_name: order.product_name || order.product_key || "Prenda",
+        quantity: qty,
+        materials_cost: materials,
+        labor_cost: labor,
+        retail_price: retail,
+        profit: Math.round((retail - materials - labor) * 100) / 100,
+        product_key: order.product_key,
+        order_id: order.id
+    };
+    const production = getMockData('production') || [];
+    production.push(newRecord);
+    setMockData('production', production);
+    return newRecord;
+}
+
 // Manejador del API Mock
 async function mockApiHandler(resource, options) {
     const urlObj = new URL(resource, window.location.origin);
@@ -761,99 +980,148 @@ async function mockApiHandler(resource, options) {
 
     // --- RUTA: PEDIDOS / ORDENES ---
     if (path === '/api/orders' && method === 'GET') {
-        const orders = getMockData('orders') || [];
+        const statusFilter = urlObj.searchParams.get('status');
+        let orders = (getMockData('orders') || []).map(mockNormalizeOrder);
+        if (statusFilter) {
+            if (!MOCK_VALID_ORDER_STATUSES.includes(statusFilter)) {
+                return makeResponse({ detail: `Estado no válido. Opciones: ${MOCK_VALID_ORDER_STATUSES.join(', ')}` }, 400);
+            }
+            orders = orders.filter(o => o.status === statusFilter);
+        }
         return makeResponse(orders);
     }
 
-    if (path === '/api/orders' && method === 'POST') {
+    if (path === '/api/orders/from-quote' && method === 'POST') {
+        const clients = getMockData('clients') || [];
+        const products = getMockData('products') || DEFAULT_PRODUCTS;
+        let clientName = String(body.client_name || "").trim();
+        let contactPhone = String(body.contact_phone || "").trim();
+        if (body.client_id) {
+            const foundClient = clients.find(c => c.id === body.client_id);
+            if (foundClient) {
+                if (!clientName) clientName = foundClient.name || "";
+                if (!contactPhone) {
+                    const cand = String(foundClient.phone || foundClient.contact || "").trim();
+                    if (cand.replace(/\D/g, '').length >= 6) contactPhone = cand;
+                }
+            }
+        }
+        if (!clientName) clientName = "Cliente";
+
+        const prod = products[body.product_key] || {};
+        const productName = String(body.product_name || "").trim() || prod.name || body.product_key;
+        let variantName = String(body.variant_name || "").trim();
+        if (body.variant_id && !variantName && Array.isArray(prod.variants)) {
+            const foundVar = prod.variants.find(v => v.id === body.variant_id);
+            if (foundVar) variantName = foundVar.name || "";
+        }
+
         const orders = getMockData('orders') || [];
-        const newOrder = {
+        const now = new Date().toISOString();
+        const built = mockBuildOrderFromCreate({
+            ...body,
+            client_name: clientName,
+            contact_phone: contactPhone,
+            product_name: productName,
+            variant_name: variantName,
+            retail_price_snapshot: body.retail_price_snapshot ?? body.quoted_price,
+            status: "pendiente"
+        });
+        const newOrder = mockNormalizeOrder({
             id: Math.random().toString(36).substring(2, 10),
-            client_id: body.client_id || "",
-            client_name: body.client_name,
-            product_key: body.product_key,
-            product_name: body.product_name,
-            size: body.size || "M",
-            custom_notes: body.custom_notes || "",
-            quoted_price: parseFloat(body.quoted_price) || 0.0,
-            due_date: body.due_date || "",
-            status: body.status || "pendiente",
-            status_updated_at: body.status_updated_at || new Date().toISOString(),
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString()
-        };
+            ...built,
+            stock_deducted: false,
+            production_id: null,
+            created_at: now,
+            updated_at: now
+        });
         orders.push(newOrder);
         setMockData('orders', orders);
         return makeResponse(newOrder, 201);
     }
 
+    if (path === '/api/orders' && method === 'POST') {
+        if (body.status && !MOCK_VALID_ORDER_STATUSES.includes(body.status)) {
+            return makeResponse({ detail: `Estado no válido. Opciones: ${MOCK_VALID_ORDER_STATUSES.join(', ')}` }, 400);
+        }
+        const orders = getMockData('orders') || [];
+        const now = new Date().toISOString();
+        const built = mockBuildOrderFromCreate(body);
+        const newOrder = mockNormalizeOrder({
+            id: Math.random().toString(36).substring(2, 10),
+            ...built,
+            stock_deducted: false,
+            production_id: null,
+            created_at: now,
+            updated_at: now
+        });
+        orders.push(newOrder);
+        setMockData('orders', orders);
+        return makeResponse(newOrder, 201);
+    }
+
+    const orderWaMatch = path.match(/^\/api\/orders\/([^/]+)\/whatsapp-ready$/);
+    if (orderWaMatch && method === 'GET') {
+        const orderId = orderWaMatch[1];
+        const orders = (getMockData('orders') || []).map(mockNormalizeOrder);
+        const order = orders.find(o => o.id === orderId);
+        if (!order) {
+            return makeResponse({ detail: "Pedido no encontrado." }, 404);
+        }
+        let phone = String(order.contact_phone || "").trim();
+        if (!phone && order.client_id) {
+            const clientObj = (getMockData('clients') || []).find(c => c.id === order.client_id);
+            if (clientObj) {
+                const cand = String(clientObj.phone || clientObj.contact || "").trim();
+                if (cand.replace(/\D/g, '').length >= 6) phone = cand;
+            }
+        }
+        const digits = phone.replace(/\D/g, '');
+        const clientName = order.client_name || "hola";
+        const productName = order.product_name || order.product_key || "Prenda";
+        const variantName = String(order.variant_name || "").trim();
+        const variantSuffix = (variantName && variantName !== "Standard / Base") ? ` (${variantName})` : "";
+        const qty = order.quantity || 1;
+        const size = order.size || "M";
+        const fmtNum = (val) => Math.round(Number(val) || 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+        const text = `Hola ${clientName}! ⚡\nTu pedido de Tormenta Indumentaria ya está listo:\n• ${productName}${variantSuffix} × ${qty} (talle ${size})\n• Total: $${fmtNum(order.quoted_price)}\n• Saldo: $${fmtNum(order.balance_amount)}\nPodemos coordinar entrega o retiro cuando quieras.\nGracias por elegir Tormenta Indumentaria 🖤`;
+        const url = digits ? `https://wa.me/${digits}?text=${encodeURIComponent(text)}` : null;
+        return makeResponse({ order_id: orderId, text, url, phone: digits });
+    }
+
     const orderStatusMatch = path.match(/^\/api\/orders\/([^/]+)\/status$/);
     if (orderStatusMatch && method === 'PUT') {
         const orderId = orderStatusMatch[1];
-        const orders = getMockData('orders') || [];
+        if (!MOCK_VALID_ORDER_STATUSES.includes(body.status)) {
+            return makeResponse({ detail: `Estado no válido. Opciones: ${MOCK_VALID_ORDER_STATUSES.join(', ')}` }, 400);
+        }
+        const orders = (getMockData('orders') || []).map(mockNormalizeOrder);
         const idx = orders.findIndex(o => o.id === orderId);
         if (idx === -1) {
             return makeResponse({ detail: "Pedido no encontrado." }, 404);
         }
-        const VALID_ORDER_STATUSES = ["pendiente", "en_confeccion", "terminado", "entregado"];
-        if (!VALID_ORDER_STATUSES.includes(body.status)) {
-            return makeResponse({ detail: `Estado no válido. Opciones: ${VALID_ORDER_STATUSES.join(', ')}` }, 400);
-        }
-        const oldStatus = orders[idx].status;
-        orders[idx].status = body.status;
-        orders[idx].status_updated_at = body.status_updated_at || new Date().toISOString();
-        orders[idx].updated_at = new Date().toISOString();
+        const order = { ...orders[idx] };
+        const newStatus = body.status;
 
-        // Si cambia a estado 'terminado' por primera vez, deducir BOM del inventario en modo Offline/Jamstack
-        if (body.status === 'terminado' && oldStatus !== 'terminado' && !orders[idx].bom_deducted) {
-            const products = getMockData('products') || {};
-            const productKey = orders[idx].product_key;
-            const bom = products[productKey] || DEFAULT_PRODUCTS[productKey];
-            const qty = orders[idx].quantity || 1;
-
-            if (bom) {
-                const inventory = getMockData('inventory') || [];
-                const movements = getMockData('movements') || [];
-                const inventoryDict = {};
-                inventory.forEach(item => { inventoryDict[item.item_key] = item; });
-
-                const needed = {
-                    cinta: Math.round((bom.cinta || 0) * qty * 100) / 100,
-                    cadenas: Math.round((bom.cadenas || 0) * qty * 100) / 100,
-                    argollas: (bom.argollas || 0) * qty,
-                    hebillas: (bom.hebillas || 0) * qty,
-                    remaches: (bom.remaches || 0) * qty,
-                    ojalillos: (bom.ojalillos || 0) * qty,
-                    varillas: (bom.varillas || 0) * qty,
-                    tachas: (bom.tachas || 0) * qty,
-                    mosquetones: (bom.mosquetones || 0) * qty
-                };
-
-                if (bom.panels_count > 0 && bom.panel_width > 0 && bom.panel_height > 0) {
-                    needed.cuerina_rollo = jsCalculateCuerinaConsumedM(
-                        bom.panel_width, bom.panel_height, bom.panels_count * qty
-                    );
+        if (newStatus === 'terminado' && !order.stock_deducted) {
+            const qty = Math.max(1, parseInt(order.quantity, 10) || 1);
+            const productName = order.product_name || order.product_key || "prenda";
+            const reference = `Orden ${orderId}: confección de ${qty}x ${productName}`;
+            if (order.product_key && order.product_key !== 'custom') {
+                const res = mockDeductBomForProduct(order.product_key, qty, reference, order.variant_id || null);
+                if (!res.ok) {
+                    return makeResponse({ detail: res.detail }, res.status || 400);
                 }
-
-                for (const [k, v] of Object.entries(needed)) {
-                    if (v > 0 && inventoryDict[k]) {
-                        inventoryDict[k].stock = Math.round((inventoryDict[k].stock - v) * 100) / 100;
-                        movements.push({
-                            id: Math.random().toString(36).substring(2, 10),
-                            item_key: k,
-                            quantity: -v,
-                            movement_type: "orden_terminada",
-                            reference: `Orden #${orders[idx].id.substring(0,6)} (${orders[idx].product_name})`,
-                            date: new Date().toISOString()
-                        });
-                    }
-                }
-                setMockData('inventory', Object.values(inventoryDict));
-                setMockData('movements', movements);
-                orders[idx].bom_deducted = true;
             }
+            const prod = mockCreateProductionFromOrder(order);
+            order.production_id = prod.id;
+            order.stock_deducted = true;
         }
 
+        order.status = newStatus;
+        order.status_updated_at = body.status_updated_at || new Date().toISOString();
+        order.updated_at = new Date().toISOString();
+        orders[idx] = mockNormalizeOrder(order);
         setMockData('orders', orders);
         return makeResponse(orders[idx]);
     }
@@ -861,28 +1129,22 @@ async function mockApiHandler(resource, options) {
     const orderMatch = path.match(/^\/api\/orders\/([^/]+)$/);
     if (orderMatch && method === 'PUT') {
         const orderId = orderMatch[1];
-        const orders = getMockData('orders') || [];
+        const orders = (getMockData('orders') || []).map(mockNormalizeOrder);
         const idx = orders.findIndex(o => o.id === orderId);
         if (idx === -1) {
             return makeResponse({ detail: "Pedido no encontrado." }, 404);
         }
-        const VALID_ORDER_STATUSES = ["pendiente", "en_confeccion", "terminado", "entregado"];
-        if (!VALID_ORDER_STATUSES.includes(body.status)) {
-            return makeResponse({ detail: `Estado no válido. Opciones: ${VALID_ORDER_STATUSES.join(', ')}` }, 400);
+        if (!MOCK_VALID_ORDER_STATUSES.includes(body.status)) {
+            return makeResponse({ detail: `Estado no válido. Opciones: ${MOCK_VALID_ORDER_STATUSES.join(', ')}` }, 400);
         }
-        orders[idx] = {
+        const built = mockBuildOrderFromCreate(body, orders[idx]);
+        orders[idx] = mockNormalizeOrder({
             ...orders[idx],
-            client_id: body.client_id || "",
-            client_name: body.client_name,
-            product_key: body.product_key,
-            product_name: body.product_name,
-            size: body.size || "M",
-            custom_notes: body.custom_notes || "",
-            quoted_price: parseFloat(body.quoted_price) || 0.0,
-            due_date: body.due_date || "",
-            status: body.status || "pendiente",
+            ...built,
+            id: orders[idx].id,
+            created_at: orders[idx].created_at || new Date().toISOString(),
             updated_at: new Date().toISOString()
-        };
+        });
         setMockData('orders', orders);
         return makeResponse(orders[idx]);
     }
@@ -1319,68 +1581,18 @@ async function mockApiHandler(resource, options) {
     // --- RUTA: HISTORIAL DE PRODUCCIÓN ---
     if (path === '/api/production' && method === 'POST') {
         const production = getMockData('production') || [];
-        const products = getMockData('products');
-        const inventory = getMockData('inventory');
-        
         if (body.product_key && body.product_key !== "custom") {
+            const products = getMockData('products') || {};
             if (products[body.product_key]) {
-                const bom = products[body.product_key];
-                const needed = {
-                    cinta: Math.round(bom.cinta * body.quantity * 100) / 100,
-                    cadenas: Math.round(bom.cadenas * body.quantity * 100) / 100,
-                    argollas: bom.argollas * body.quantity,
-                    hebillas: bom.hebillas * body.quantity,
-                    remaches: bom.remaches * body.quantity,
-                    ojalillos: bom.ojalillos * body.quantity,
-                    varillas: bom.varillas * body.quantity,
-                    tachas: bom.tachas * body.quantity,
-                    mosquetones: bom.mosquetones * body.quantity
-                };
-                
-                if (bom.panels_count > 0 && bom.panel_width > 0 && bom.panel_height > 0) {
-                    needed.cuerina_rollo = jsCalculateCuerinaConsumedM(
-                        bom.panel_width, bom.panel_height, bom.panels_count * body.quantity
-                    );
+                const res = mockDeductBomForProduct(
+                    body.product_key,
+                    body.quantity,
+                    `Confección de ${body.quantity}x ${body.product_name}`,
+                    body.variant_id || null
+                );
+                if (!res.ok) {
+                    return makeResponse({ detail: res.detail }, res.status || 400);
                 }
-                
-                const actualNeeded = {};
-                for (const [k, v] of Object.entries(needed)) {
-                    if (v > 0) actualNeeded[k] = v;
-                }
-                
-                const shortages = [];
-                const inventoryDict = {};
-                inventory.forEach(item => { inventoryDict[item.item_key] = item; });
-                
-                for (const [key, qty] of Object.entries(actualNeeded)) {
-                    const invItem = inventoryDict[key];
-                    if (!invItem) {
-                        shortages.push(`Insumo '${key}' no encontrado en inventario`);
-                    } else if (invItem.stock < qty) {
-                        shortages.push(`${invItem.name} (falta ${Math.round((qty - invItem.stock) * 100) / 100} ${invItem.unit})`);
-                    }
-                }
-                
-                if (shortages.length > 0) {
-                    return makeResponse({ detail: "Falta stock de materiales: " + shortages.join(", ") }, 400);
-                }
-                
-                const movements = getMockData('movements') || [];
-                for (const [key, qty] of Object.entries(actualNeeded)) {
-                    inventoryDict[key].stock = Math.round((inventoryDict[key].stock - qty) * 100) / 100;
-                    
-                    movements.push({
-                        id: Math.random().toString(36).substring(2, 10),
-                        item_key: key,
-                        quantity: -qty,
-                        movement_type: "produccion",
-                        reference: `Confección de ${body.quantity}x ${body.product_name}`,
-                        date: new Date().toISOString()
-                    });
-                }
-                
-                setMockData('inventory', Object.values(inventoryDict));
-                setMockData('movements', movements);
             }
         }
         
@@ -2580,6 +2792,7 @@ function renderStripsRollMap(rollWidth, rollLengthM, stripW, stripH, packing, ne
 
 // --- MÓDULO 3: COTIZADOR / PRESUPUESTADOR ---
 let lastQuoteSnapshot = null; // para pasar a Órdenes con adelanto
+let pendingQuoteSnapshots = null; // snapshots de costo al crear orden desde cotización
 
 function prefillOrderFromQuote() {
     if (!lastQuoteSnapshot) {
@@ -2587,6 +2800,11 @@ function prefillOrderFromQuote() {
         return;
     }
     const q = lastQuoteSnapshot;
+    pendingQuoteSnapshots = {
+        materials_cost_snapshot: q.total_materials ?? null,
+        labor_cost_snapshot: q.labor_total ?? null,
+        retail_price_snapshot: q.suggested_retail_price ?? null
+    };
     switchTab('orders');
     // Esperar a que se carguen dropdowns de órdenes
     setTimeout(() => {
@@ -2598,9 +2816,11 @@ function prefillOrderFromQuote() {
         if (panel) panel.open = true;
         if (prodSel && q.product_key) {
             prodSel.value = q.product_key;
+            prodSel.dispatchEvent(new Event('change'));
         }
         if (clientSel && q.client_id) {
             clientSel.value = q.client_id;
+            clientSel.dispatchEvent(new Event('change'));
         }
         if (priceEl) priceEl.value = Math.round(q.suggested_retail_price || 0);
         if (depositEl) {
@@ -5242,6 +5462,7 @@ function buildOrderCardHTML(order, { compact = false } = {}) {
         </div>
         <div class="order-actions" style="flex-wrap:wrap;gap:4px;">
             ${showAdvance ? `<button type="button" class="kanban-advance-btn" onclick="advanceOrderStatus('${escapeHtml(order.id)}','${escapeHtml(status)}')">→ ${escapeHtml(nextLabel)}</button>` : '<span class="order-done-label">Entregada</span>'}
+            ${(status === 'terminado' || status === 'entregado') ? `<button type="button" class="client-action-btn load-btn" onclick="sendOrderWhatsappReady('${escapeHtml(order.id)}')" title="Avisar por WhatsApp que el pedido está listo">📱 Avisar</button>` : ''}
             <button type="button" class="client-action-btn load-btn" onclick="openShippingModal('${escapeHtml(order.id)}')" title="Guía de Despacho PDF">📦 Despacho</button>
             <button type="button" class="client-action-btn load-btn" onclick="openQRModal('${escapeHtml(order.id)}')" title="Etiqueta QR Taller">📱 QR</button>
             ${balance > 0 ? `<button type="button" class="client-action-btn edit-btn" onclick="openTransactionModal('${escapeHtml(order.id)}')" title="Registrar Pago de Saldo">💰 Cobrar</button>` : ''}
@@ -5249,6 +5470,31 @@ function buildOrderCardHTML(order, { compact = false } = {}) {
         </div>
     `;
 }
+
+async function sendOrderWhatsappReady(orderId) {
+    try {
+        const res = await fetch(`/api/orders/${orderId}/whatsapp-ready`);
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.detail || 'No se pudo generar el mensaje de WhatsApp');
+        }
+        const data = await res.json();
+        if (data.url && isSafeHttpUrl(data.url)) {
+            window.open(data.url, '_blank', 'noopener,noreferrer');
+            showToast('Abriendo WhatsApp con aviso de pedido listo', 'success');
+        } else if (data.text) {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(data.text);
+                showToast('Sin teléfono cargado: mensaje copiado al portapapeles', 'success');
+            } else {
+                alert(data.text);
+            }
+        }
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+window.sendOrderWhatsappReady = sendOrderWhatsappReady;
 
 async function loadOrders() {
     try {
@@ -5305,10 +5551,12 @@ async function handleCreateOrder(event) {
         contact_phone: (document.getElementById('order_phone')?.value || '').trim(),
         due_date: document.getElementById('order_due').value,
         status: 'pendiente',
+        ...(pendingQuoteSnapshots || {})
     };
+    const endpoint = pendingQuoteSnapshots ? '/api/orders/from-quote' : '/api/orders';
 
     try {
-        const response = await fetch('/api/orders', {
+        const response = await fetch(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
@@ -5317,6 +5565,7 @@ async function handleCreateOrder(event) {
             const err = await response.json().catch(() => ({}));
             throw new Error(err.detail || 'Error al crear la orden');
         }
+        pendingQuoteSnapshots = null;
         showToast('Orden creada', 'success');
         document.getElementById('order-form').reset();
         const qty = document.getElementById('order_qty');

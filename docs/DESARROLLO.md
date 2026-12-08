@@ -10,7 +10,7 @@
 | **Producto** | Sistema operativo del taller (no ERP genérico, no e-commerce) |
 | **Release activo** | `pedidos-punta-a-punta` / **Bystorm v2.1** |
 | **Estado del núcleo** | D1–D10 **hechos** (v2.1 completado + PWA + Módulos A–E) |
-| **Última actualización de este doc** | 2026-08-01 |
+| **Última actualización de este doc** | 2026-12-08 |
 
 ---
 
@@ -114,7 +114,7 @@ static/
   ├── app.js       # UI + mockApiHandler (paridad offline)
   └── style.css
 
-test_main.py       # regresión + 22/22 tests pasados
+test_main.py       # regresión + T1–T9 + paridad offline + PWA + finanzas
 ```
 
 ### Módulos de UI (orden de menú)
@@ -183,17 +183,9 @@ KPI “Por cobrar” · `POST .../payments` separado · pulido visual no bloquea
 
 ## 6. Orden de trabajo recomendado (para el próximo agente/humano)
 
-### Ahora mismo → cerrar v2.1
+### Estado de v2.1
 
-```text
-D4  from-quote + payment_status en create
-  → D5  tests T2, T7 (+ regresión)
-  → D6  mock offline idéntico
-  → D7  UI cotizador → orden
-  → D8  UI órdenes enriquecida
-  → D9  WhatsApp listo + touch
-  → D10 QA escenario Tormenta (sección 10 del plan)
-```
+Release `pedidos-punta-a-punta` (D1–D10) **cerrado y verificado**, incluyendo `POST /api/orders/from-quote`, `GET /api/orders/{id}/whatsapp-ready`, botón **Avisar** en órdenes terminadas/entregadas y paridad completa en `mockApiHandler`.
 
 ### Después de v2.1 (backlog, no empezar sin acuerdo)
 
@@ -250,12 +242,12 @@ Un día = un commit o un PR pequeño. Preferible a un monstruo de 10 archivos si
 | # | Caso | Estado orientativo |
 |---|------|--------------------|
 | T1 | Orden con adelanto 50% → `payment_status=adelanto` | Cubierto |
-| T2 | `from-quote` → 201 + snapshots | **Pendiente (D4/D5)** |
+| T2 | `from-quote` → 201 + snapshots | Cubierto |
 | T3 | pendiente → en_confeccion sin tocar stock | Cubierto |
 | T4 | → terminado con stock OK | Cubierto |
 | T5 | → terminado sin stock → 400 | Cubierto |
 | T6 | segundo terminado idempotente | Cubierto |
-| T7 | whatsapp-ready | **Pendiente (D9/D5)** |
+| T7 | whatsapp-ready | Cubierto |
 | T8 | producción manual sigue OK | Cubierto (regresión) |
 | T9 | órdenes legacy con defaults | Cubierto |
 
@@ -330,11 +322,11 @@ Antes de commit: si los tests ensuciaron movimientos/stock, restaurar desde `mai
 
 ## 14. Contacto del trabajo en curso
 
-- **Release tag conceptual:** `pedidos-punta-a-punta`  
+- **Release tag conceptual:** `pedidos-punta-a-punta` (completado)  
 - **Plan detallado:** [`PLAN_IMPLEMENTACION_PEDIDOS.md`](./PLAN_IMPLEMENTACION_PEDIDOS.md)  
-- **Siguiente tarea por defecto para un robot:** **D4** — `POST /api/orders/from-quote`
+- **Siguiente foco:** Backlog post-v2.1 (ver §6) o mantenimiento / mejoras pedidas por el taller.
 
-Si el usuario dice solo “seguí con Bystorm / Tormenta / pedidos”, asumir **D4** salvo que indique otro día o un bug urgente de producción.
+Si el usuario dice solo “seguí con Bystorm / Tormenta / pedidos”, revisar este documento y confirmar qué ítem del backlog o mejora priorizar.
 
 ---
 

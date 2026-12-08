@@ -907,6 +907,91 @@ def test_api_stores_markup_verbatim_frontend_must_escape():
     assert "escapeHtml(order.product_name" in source
 
 
+def test_t2_create_order_from_quote():
+    """T2: POST /api/orders/from-quote crea orden pendiente con snapshots y resuelve cliente."""
+    c_res = client.post(
+        "/api/clients",
+        json={"name": "Camila Quote", "contact": "+56 9 8765 4321"},
+    )
+    assert c_res.status_code == 201
+    cid = c_res.json()["id"]
+
+    payload = {
+        "client_id": cid,
+        "product_key": "arnes_body",
+        "quantity": 2,
+        "size": "L",
+        "quoted_price": 45000,
+        "deposit_amount": 22500,
+        "due_date": "2026-12-20",
+        "materials_cost_snapshot": 12000,
+        "labor_cost_snapshot": 8000,
+        "notes": "Hebillas negras, sin níquel",
+    }
+    res = client.post("/api/orders/from-quote", json=payload)
+    assert res.status_code == 201
+    data = res.json()
+    assert data["status"] == "pendiente"
+    assert data["client_name"] == "Camila Quote"
+    assert data["contact_phone"] == "+56 9 8765 4321"
+    assert data["product_name"]
+    assert data["quantity"] == 2
+    assert data["payment_status"] == "adelanto"
+    assert data["balance_amount"] == 22500
+    assert data["materials_cost_snapshot"] == 12000
+    assert data["labor_cost_snapshot"] == 8000
+    assert data["retail_price_snapshot"] == 45000
+    assert data["stock_deducted"] is False
+
+
+def test_t7_whatsapp_ready():
+    """T7: GET /api/orders/{id}/whatsapp-ready devuelve texto + URL wa.me o solo texto sin teléfono."""
+    order_with_phone = _make_order(
+        client_name="Sofía WA",
+        product_key="choker_dring",
+        product_name="Choker Neopunk",
+        quantity=1,
+        size="M",
+        quoted_price=18000,
+        deposit_amount=9000,
+        contact_phone="+56 9 1234-5678",
+    )
+    r1 = client.get(f"/api/orders/{order_with_phone['id']}/whatsapp-ready")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert "Sofía WA" in d1["text"]
+    assert "Choker Neopunk" in d1["text"]
+    assert "$9.000" in d1["text"]
+    assert d1["phone"] == "56912345678"
+    assert d1["url"].startswith("https://wa.me/56912345678?text=")
+
+    order_no_phone = _make_order(
+        client_name="Sin Teléfono",
+        product_key="arnes",
+        product_name="Arnés Base",
+        contact_phone="",
+    )
+    r2 = client.get(f"/api/orders/{order_no_phone['id']}/whatsapp-ready")
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert "Sin Teléfono" in d2["text"]
+    assert d2["url"] is None
+    assert d2["phone"] == ""
+
+    r404 = client.get("/api/orders/noexiste99/whatsapp-ready")
+    assert r404.status_code == 404
+
+
+def test_offline_mock_has_order_parity_routes():
+    """Verifica que static/app.js incluya paridad offline para from-quote, whatsapp-ready y stock_deducted."""
+    source = STATIC_APP_JS.read_text(encoding="utf-8")
+    assert "/api/orders/from-quote" in source
+    assert "whatsapp-ready" in source
+    assert "mockDeductBomForProduct" in source
+    assert "order.stock_deducted = true" in source
+
+
+
 
 
 
